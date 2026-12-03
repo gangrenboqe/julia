@@ -389,6 +389,7 @@ struct jl_linker_info_t {
     DenseMap<void *, orc::SymbolStringPtr> global_targets;
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     DenseMap<jl_ccall_spec_t, orc::SymbolStringPtr> ccall_targets;
+    DenseMap<jl_ccall_spec_t, orc::SymbolStringPtr> ccall_slots;
     // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
 };
@@ -427,6 +428,9 @@ public:
     StringRef get_call_target(jl_code_instance_t *ci, bool specsig, bool always_inline) JL_CANSAFEPOINT;
     Function *get_ccall_target(const char *f_name, void *f_lib,
                                jl_value_t *target, uint64_t site, CallingConv::ID cc);
+    // The slot to call a foreign symbol through, for `use_jlplt == 2`
+    GlobalVariable *get_ccall_slot(const char *f_name, void *f_lib,
+                                   jl_value_t *target, uint64_t site, CallingConv::ID cc);
 
     // Discard all the context that will be invalidated when we compile the
     // module.  The context and module will be moved to the jl_emitted_output_t.
@@ -444,6 +448,8 @@ public:
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
     // foreign symbol -> LLVM function declaration
     DenseMap<jl_ccall_spec_t, Function *> ccall_targets;
+    // foreign symbol -> declaration of the slot to call it through (use_jlplt == 2)
+    DenseMap<jl_ccall_spec_t, GlobalVariable *> ccall_slots;
 
     SmallVector<cfunc_decl_t,0> cfuncs;
     std::map<void*, GlobalVariable*> global_targets;
@@ -526,8 +532,8 @@ std::string emit_abi_constreturn(jl_codegen_output_t &out, bool specsig, jl_code
 
 Function *emit_tojlinvoke(jl_code_instance_t *codeinst, StringRef theFptrName, jl_codegen_output_t &out) JL_CANSAFEPOINT;
 bool isSlotThunk(const GlobalObject &G) JL_NOTSAFEPOINT;
-void emit_plt_stub(jl_codegen_output_t &out, Function *StubFn, StringRef Resolve,
-                   ArrayRef<Constant *> Data, bool LargeCodeModel) JL_NOTSAFEPOINT;
+GlobalVariable *emit_plt_stub(jl_codegen_output_t &out, Function *StubFn, StringRef Resolve,
+                              ArrayRef<Constant *> Data, bool LargeCodeModel) JL_NOTSAFEPOINT;
 // The lib, func and target fields of a csymbol_data_t
 struct csymbol_data_fields_t {
     Constant *lib;
@@ -536,11 +542,11 @@ struct csymbol_data_fields_t {
 };
 csymbol_data_fields_t csymbol_data_fields(jl_codegen_output_t &out, const char *f_name,
                                           const void *f_lib, jl_value_t *target) JL_CANSAFEPOINT;
-void emit_ccall_stub(jl_codegen_output_t &out, const csymbol_data_fields_t &Fields,
-                     Function *StubFn, bool LargeCodeModel) JL_NOTSAFEPOINT;
-void emit_ccall_stub_template(jl_codegen_output_t &out, Function *F,
-                              ArrayRef<Constant *> Placeholders,
-                              bool LargeCodeModel) JL_NOTSAFEPOINT;
+GlobalVariable *emit_ccall_stub(jl_codegen_output_t &out, const csymbol_data_fields_t &Fields,
+                                Function *StubFn, bool LargeCodeModel) JL_NOTSAFEPOINT;
+GlobalVariable *emit_ccall_stub_template(jl_codegen_output_t &out, Function *F,
+                                         ArrayRef<Constant *> Placeholders,
+                                         bool LargeCodeModel) JL_NOTSAFEPOINT;
 void emit_specsig_to_fptr1(
         Function *gf_thunk, jl_returninfo_t::CallingConv cc, unsigned return_roots,
         jl_value_t *calltype, jl_value_t *rettype, bool is_for_opaque_closure,
@@ -682,18 +688,22 @@ class JuliaOJIT;
 // its placeholder symbols defined as absolute values.
 class JLPLTStub {
 public:
-    // Define the stub `F` in `Out`, with an external global for each placeholder
-    typedef void (*EmitFn)(jl_codegen_output_t &Out, Function *F,
-                           ArrayRef<Constant *> Placeholders,
-                           bool LargeCodeModel) JL_NOTSAFEPOINT;
+    // Define the stub `F` in `Out`, with an external global for each placeholder, and
+    // return its slot
+    typedef GlobalVariable *(*EmitFn)(jl_codegen_output_t &Out, Function *F,
+                                      ArrayRef<Constant *> Placeholders,
+                                      bool LargeCodeModel) JL_NOTSAFEPOINT;
     JLPLTStub(EmitFn Emit, unsigned NumPlaceholders) JL_NOTSAFEPOINT
       : Emit(Emit), NumPlaceholders(NumPlaceholders) {}
     ~JLPLTStub() JL_NOTSAFEPOINT = default;
     // The template's object, or NULL if it failed to compile. GC safe.
     MemoryBuffer *get(JuliaOJIT &JIT) JL_CANSAFEPOINT_ENTER_LEAVE;
+    // `SlotName`, if not NULL, exports the slot under that name; `SlotTarget`, if not 0, is
+    // the slot's initial value instead of the trampoline.
     Expected<std::unique_ptr<jitlink::LinkGraph>>
     instantiate(JuliaOJIT &JIT, MemoryBuffer &T, orc::SymbolStringPtr Name,
-                ArrayRef<uint64_t> Values) JL_NOTSAFEPOINT;
+                ArrayRef<uint64_t> Values, orc::SymbolStringPtr SlotName = nullptr,
+                uint64_t SlotTarget = 0) JL_NOTSAFEPOINT;
 
 private:
     void compile(JuliaOJIT &JIT) JL_CANSAFEPOINT_ENTER_LEAVE;
@@ -962,6 +972,10 @@ protected:
     void linkCCall(jitlink::LinkGraph &G,
                    jitlink::Symbol &Sym,
                    jl_ccall_spec_t CCall) JL_NOTSAFEPOINT;
+    // Link a slot to call a foreign symbol through, holding its address or a stub's.
+    void linkCCallSlot(jitlink::LinkGraph &G,
+                       jitlink::Symbol &Sym,
+                       jl_ccall_spec_t CCall) JL_NOTSAFEPOINT;
 
     // If the provided CodeInstance is neither compiled nor has an ORC symbol in
     // CISymbols, look for a compatible CodeInstance in the MethodInstance's

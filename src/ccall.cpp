@@ -157,24 +157,25 @@ csymbol_data_fields_t csymbol_data_fields(jl_codegen_output_t &out, const char *
     return Fields;
 }
 
-// Define `StubFn` as the stub of a foreign symbol (see emit_plt_stub)
-void emit_ccall_stub(jl_codegen_output_t &out, const csymbol_data_fields_t &Fields,
-                     Function *StubFn, bool LargeCodeModel)
+// Define `StubFn` (unless NULL) as the stub of a foreign symbol, and return its slot (see
+// emit_plt_stub)
+GlobalVariable *emit_ccall_stub(jl_codegen_output_t &out, const csymbol_data_fields_t &Fields,
+                                Function *StubFn, bool LargeCodeModel)
 {
-    emit_plt_stub(out, StubFn, XSTR(jl_bind_foreignsymbol_slot), {Fields.lib, Fields.func, Fields.target},
-                  LargeCodeModel);
+    return emit_plt_stub(out, StubFn, XSTR(jl_bind_foreignsymbol_slot),
+                         {Fields.lib, Fields.func, Fields.target}, LargeCodeModel);
 }
 
 // The JIT's template for emit_ccall_stub (see JLPLTStub), with
 // placeholders for the lib, func and target
-void emit_ccall_stub_template(jl_codegen_output_t &out, Function *F,
-                              ArrayRef<Constant *> Placeholders, bool LargeCodeModel)
+GlobalVariable *emit_ccall_stub_template(jl_codegen_output_t &out, Function *F,
+                                         ArrayRef<Constant *> Placeholders, bool LargeCodeModel)
 {
     // The target field points at a cell holding the target, as in images
     auto Target = new GlobalVariable(out.get_module(), Placeholders[2]->getType(),
                                      /*isConstant=*/true, GlobalValue::PrivateLinkage,
                                      Placeholders[2], "target");
-    emit_ccall_stub(out, {Placeholders[0], Placeholders[1], Target}, F, LargeCodeModel);
+    return emit_ccall_stub(out, {Placeholders[0], Placeholders[1], Target}, F, LargeCodeModel);
 }
 
 // The csymbol_data_t of a cglobal, whose slot is the cache from runtime_sym_gv.
@@ -2164,12 +2165,23 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     else {
         assert(symarg.f_name || symarg.f_name_expr);
         ++DeferredCCallLookups;
-        // A call to the symbol's placeholder, which linking binds to the
-        // symbol or to its stub (see emit_ccall_stub)
         uint64_t site = symarg.target ? jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1) : 0;
-        llvmf = ctx.emission_context.get_ccall_target(symarg.f_name,
-                                                       (void *)symarg.f_lib,
-                                                       symarg.target, site, cc);
+        if (ctx.params->use_jlplt == 2) {
+            // Another thread may bind the slot while we load the target.
+            GlobalVariable *slot = ctx.emission_context.get_ccall_slot(
+                symarg.f_name, (void *)symarg.f_lib, symarg.target, site, cc);
+            auto *target = ctx.builder.CreateAlignedLoad(getPointerTy(ctx.builder.getContext()),
+                                                         slot, Align(sizeof(void *)));
+            target->setAtomic(AtomicOrdering::Unordered);
+            llvmf = target;
+        }
+        else {
+            // A call to the symbol's placeholder, which linking binds to the
+            // symbol or to its stub (see emit_ccall_stub)
+            llvmf = ctx.emission_context.get_ccall_target(symarg.f_name,
+                                                           (void *)symarg.f_lib,
+                                                           symarg.target, site, cc);
+        }
     }
 
     // Cancellation guard (`@ccall cancel_handler=(fn, state)`): fill a

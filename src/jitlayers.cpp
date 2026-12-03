@@ -288,6 +288,22 @@ Function *jl_codegen_output_t::get_ccall_target(const char *f_name, void *f_lib,
     return f;
 }
 
+GlobalVariable *jl_codegen_output_t::get_ccall_slot(const char *f_name, void *f_lib,
+                                                    jl_value_t *target, uint64_t site,
+                                                    CallingConv::ID cc)
+{
+    assert(f_name || target);
+    auto &gv = ccall_slots[{f_name, f_lib, target, site, cc}];
+    if (gv)
+        return gv;
+    std::string name = f_name ? names(f_name, "$slot_") : names("ccall_dyn$slot_");
+    auto PtrTy = PointerType::getUnqual(get_context());
+    gv = new GlobalVariable(get_module(), PtrTy, /*isConstant=*/false,
+                            GlobalVariable::ExternalLinkage, nullptr, name);
+    gv->setAlignment(Align(sizeof(void *)));
+    return gv;
+}
+
 jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx,
                                                 std::unique_ptr<Module> mod,
                                                 orc::SymbolStringPool &SSP)
@@ -312,6 +328,8 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
         info->global_targets[val] = intern(gv->getName());
     for (auto [func, target] : ccall_targets)
         info->ccall_targets[func] = intern(target->getName());
+    for (auto [func, slot] : ccall_slots)
+        info->ccall_slots[func] = intern(slot->getName());
     if (!deferred_gots.empty()) {
         // Kept, and their addresses taken, so that they stay in the object for the JIT to
         // find and point at the code, even if optimizing removes the calls through them, and
@@ -1385,6 +1403,7 @@ private:
 
 // The names of the stub and of its placeholders in the module of a template
 static const char *const StubTemplateName = "__jl_stub";
+static const char *const StubTemplateSlotName = "__jl_stub_slot";
 static std::string stubPlaceholderName(unsigned i) JL_NOTSAFEPOINT
 {
     return "__jl_stub_placeholder" + std::to_string(i);
@@ -1412,10 +1431,12 @@ void JLPLTStub::compile(JuliaOJIT &JIT)
                                                   stubPlaceholderName(i)));
     Function *F = Function::Create(FunctionType::get(Type::getVoidTy(*Ctx), false),
                                    GlobalValue::ExternalLinkage, StubTemplateName, *Mod);
-    Emit(Out, F, Placeholders, JIT.getCodeModel() == CodeModel::Large);
-    // The JIT stub is called from other modules.
+    GlobalVariable *Slot = Emit(Out, F, Placeholders, JIT.getCodeModel() == CodeModel::Large);
+    // The JIT stub is called from other modules, and its slot may be called through.
     F->setLinkage(GlobalValue::ExternalLinkage);
     F->setVisibility(GlobalValue::DefaultVisibility);
+    Slot->setLinkage(GlobalValue::ExternalLinkage);
+    Slot->setName(StubTemplateSlotName);
     JIT.optimizeModule(*Mod);
     Obj = JIT.compileModule(*Mod);
 }
@@ -1424,7 +1445,8 @@ void JLPLTStub::compile(JuliaOJIT &JIT)
 // placeholders defined as `Values`.
 Expected<std::unique_ptr<jitlink::LinkGraph>>
 JLPLTStub::instantiate(JuliaOJIT &JIT, MemoryBuffer &T, orc::SymbolStringPtr Name,
-                               ArrayRef<uint64_t> Values)
+                               ArrayRef<uint64_t> Values, orc::SymbolStringPtr SlotName,
+                               uint64_t SlotTarget)
 {
     using namespace jitlink;
     assert(Values.size() == NumPlaceholders);
@@ -1433,13 +1455,42 @@ JLPLTStub::instantiate(JuliaOJIT &JIT, MemoryBuffer &T, orc::SymbolStringPtr Nam
     if (!G)
         return G.takeError();
     auto StubName = JIT.mangle(StubTemplateName);
+    auto TemplateSlotName = JIT.mangle(StubTemplateSlotName);
+    Symbol *Slot = nullptr;
     for (Symbol *Sym : (*G)->defined_symbols()) {
         if (!Sym->hasName())
             continue;
-        if (Sym->getName() == StubName)
+        if (Sym->getName() == StubName) {
             Sym->setName(Name);
-        else
+        }
+        else if (Sym->getName() == TemplateSlotName) {
+            Slot = Sym;
+            if (SlotName)
+                Sym->setName(SlotName);
+            else
+                Sym->setScope(Scope::Local);
+        }
+        else {
             Sym->setScope(Scope::Local);
+        }
+    }
+    if (SlotTarget) {
+        // The slot starts out bound: point its initializer at the target
+        assert(Slot);
+        Symbol &Target = (*G)->addAbsoluteSymbol(JIT.mangle("__jl_stub_slot_target"),
+                                                 orc::ExecutorAddr(SlotTarget), 0,
+                                                 Linkage::Strong, Scope::Local, false);
+        bool Bound = false;
+        for (Edge &E : Slot->getBlock().edges()) {
+            if (E.getOffset() == Slot->getOffset()) {
+                // (the trampoline may be addressed from its section's start)
+                E.setTarget(Target);
+                E.setAddend(0);
+                Bound = true;
+            }
+        }
+        assert(Bound && "no initializer for the slot");
+        (void)Bound;
     }
     for (unsigned i = 0; i < NumPlaceholders; i++)
         if (Symbol *Sym = (*G)->findExternalSymbolByName(JIT.mangle(stubPlaceholderName(i))))
@@ -1451,15 +1502,16 @@ JLPLTStub::instantiate(JuliaOJIT &JIT, MemoryBuffer &T, orc::SymbolStringPtr Nam
 class JLPLTStubUnit : public orc::MaterializationUnit {
 public:
     JLPLTStubUnit(JuliaOJIT &JIT, ObjectLinkingLayer &OL, JLPLTStub &Template,
-                  SymbolStringPtr Sym, ArrayRef<uint64_t> Values) JL_NOTSAFEPOINT
-      : orc::MaterializationUnit({{{JIT.mangle(*Sym),
-                                    JITSymbolFlags::Exported | JITSymbolFlags::Callable}},
-                                  {}}),
+                  SymbolStringPtr Sym, ArrayRef<uint64_t> Values,
+                  SymbolStringPtr SlotSym = nullptr, uint64_t SlotTarget = 0) JL_NOTSAFEPOINT
+      : orc::MaterializationUnit(interface(JIT, Sym, SlotSym)),
         JIT(JIT),
         OL(OL),
         Template(Template),
         Sym(Sym),
-        Values(Values.begin(), Values.end())
+        Values(Values.begin(), Values.end()),
+        SlotSym(SlotSym),
+        SlotTarget(SlotTarget)
     {}
 
     // During materialization: finalizers disabled, GC safe
@@ -1470,7 +1522,8 @@ public:
             R->failMaterialization();
             return;
         }
-        auto G = Template.instantiate(JIT, *T, JIT.mangle(*Sym), Values);
+        auto G = Template.instantiate(JIT, *T, JIT.mangle(*Sym), Values,
+                                      SlotSym ? JIT.mangle(*SlotSym) : nullptr, SlotTarget);
         if (!G) {
 #ifndef __clang_gcanalyzer__ // reportError runs an unknown callback
             R->getExecutionSession().reportError(G.takeError());
@@ -1491,6 +1544,18 @@ private:
     JLPLTStub &Template;
     SymbolStringPtr Sym;
     SmallVector<uint64_t, 3> Values;
+    SymbolStringPtr SlotSym;
+    uint64_t SlotTarget;
+
+    static Interface interface(JuliaOJIT &JIT, SymbolStringPtr Sym,
+                               SymbolStringPtr SlotSym) JL_NOTSAFEPOINT
+    {
+        orc::SymbolFlagsMap Flags;
+        Flags[JIT.mangle(*Sym)] = JITSymbolFlags::Exported | JITSymbolFlags::Callable;
+        if (SlotSym)
+            Flags[JIT.mangle(*SlotSym)] = JITSymbolFlags::Exported;
+        return Interface(std::move(Flags), nullptr);
+    }
 };
 
 #if defined(LLVM_SHLIB)
@@ -2735,6 +2800,12 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
             continue;
         linkCCall(G, *It->second, CCall);
     }
+    for (auto &[CCall, T] : Info->ccall_slots) {
+        auto It = Syms.find(T);
+        if (It == Syms.end())
+            continue;
+        linkCCallSlot(G, *It->second, CCall);
+    }
 
     // Rename globals and add mappings
     // TODO: don't leak when we have a way to GC code
@@ -2847,6 +2918,23 @@ void JuliaOJIT::linkCCall(jitlink::LinkGraph &G,
     cantFail(JD.define(std::make_unique<JLPLTStubUnit>(
         *this, ObjectLayer, CCallStubTemplate, Name, Values)));
     Sym.setName(mangle(*Name));
+}
+
+void JuliaOJIT::linkCCallSlot(jitlink::LinkGraph &G,
+                              jitlink::Symbol &Sym,
+                              jl_ccall_spec_t CCall) JL_NOTSAFEPOINT
+{
+    // The slot of a new stub, bound already if the symbol's library is loaded
+    void *Addr;
+    uint64_t Target = ccall_lookup(CCall, Addr) ? (uintptr_t)Addr : 0;
+    const char *Func = CCall.func ? CCall.func : "dyn";
+    auto Name = ES.intern(Names("jlcstub#", Func, "#"));
+    auto SlotName = ES.intern(Names("jlcslot#", Func, "#"));
+    const uint64_t Values[3] = {(uintptr_t)CCall.lib, (uintptr_t)CCall.func,
+                                (uintptr_t)CCall.target};
+    cantFail(JD.define(std::make_unique<JLPLTStubUnit>(
+        *this, ObjectLayer, CCallStubTemplate, Name, Values, SlotName, Target)));
+    Sym.setName(mangle(*SlotName));
 }
 
 jl_code_instance_t *JuliaOJIT::findCompatibleCI(jl_code_instance_t *ci)
