@@ -362,6 +362,7 @@ NOINLINE size_t rec_backtrace(jl_bt_element_t *bt_data, size_t maxsize, int skip
 static NOINLINE size_t rec_backtrace_async_safe(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT
 {
     jl_unw_here_t context;
+    memset(&context, 0, sizeof(context));
     if (maxsize == 0 || jl_unw_get(&context) < 0)
         return 0;
     bt_cursor_t cursor;

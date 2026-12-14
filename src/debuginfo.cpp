@@ -800,19 +800,31 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
                     // symbol map hasn't been generated yet, so fill it in now
                     std::unique_lock<std::shared_mutex> write_lock(getJITDebugRegistry().symbol_mutex);
                     if (symbolmap->empty()) {
+                        // The map is shared by every section of the object, so it
+                        // holds the symbols of all its code sections.
+                        auto secend = Section.getObject()->section_end();
                         for (auto sym : Section.getObject()->symbols()) {
-                            if (!Section.containsSymbol(sym))
+                            auto maybe_sec = sym.getSection();
+                            if (!maybe_sec) {
+                                consumeError(maybe_sec.takeError());
+                                continue;
+                            }
+                            if (maybe_sec.get() == secend || !maybe_sec.get()->isText())
                                 continue;
 
                             auto maybe_addr = sym.getAddress();
-                            if (!maybe_addr)
+                            if (!maybe_addr) {
+                                consumeError(maybe_addr.takeError());
                                 continue;
+                            }
                             size_t addr = maybe_addr.get();
 
                             auto maybe_nameref = sym.getName();
                             StringRef nameref{};
                             if (maybe_nameref)
                                 nameref = maybe_nameref.get();
+                            else
+                                consumeError(maybe_nameref.takeError());
 
                             symbolmap->emplace(addr, nameref);
                         }
@@ -821,7 +833,8 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
                 read_lock.lock();
             }
             auto fit = symbolmap->lower_bound(pointer + slide);
-            if (fit != symbolmap->end()) {
+            // a symbol of an earlier section says nothing about this address
+            if (fit != symbolmap->end() && fit->first >= Section.getAddress()) {
                 addr = fit->first;
                 nameref = fit->second;
             }
